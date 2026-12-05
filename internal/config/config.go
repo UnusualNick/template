@@ -5,10 +5,12 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
+	GRPCAddr              string
 	HTTPAddr              string
 	HTTPReadTimeout       time.Duration
 	HTTPReadHeaderTimeout time.Duration
@@ -28,8 +30,16 @@ type Config struct {
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int
 	PositionQueueSize     int
-	PushHTTPURL           string
+	PositionStreamBuffer  int
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	BrokerBrokers        []string
+	BrokerRequestTimeout time.Duration
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 }
 
 func Load() (Config, error) {
@@ -37,6 +47,9 @@ func Load() (Config, error) {
 	var err error
 
 	if cfg.HTTPAddr, err = required("HTTP_ADDR"); err != nil {
+		return Config{}, err
+	}
+	if cfg.GRPCAddr, err = required("GRPC_ADDR"); err != nil {
 		return Config{}, err
 	}
 	if cfg.HTTPReadTimeout, err = duration("HTTP_READ_TIMEOUT"); err != nil {
@@ -94,10 +107,33 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.PositionQueueSize = int(queueSize)
-	if cfg.PushHTTPURL, err = required("PUSH_HTTP_URL"); err != nil {
+	var streamBuffer int32
+	if streamBuffer, err = positiveInt32("POSITION_STREAM_BUFFER_SIZE"); err != nil {
+		return Config{}, err
+	}
+	cfg.PositionStreamBuffer = int(streamBuffer)
+	if cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR"); err != nil {
 		return Config{}, err
 	}
 	if cfg.PushRequestTimeout, err = duration("PUSH_REQUEST_TIMEOUT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerBrokers, err = brokers("BROKER_BROKERS"); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerRequestTimeout, err = duration("BROKER_REQUEST_TIMEOUT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripEventsTopic, err = required("TRIP_EVENTS_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripCommandsTopic, err = required("TRIP_COMMANDS_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripCommandsDLQTopic, err = required("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ConsumerGroup, err = required("CONSUMER_GROUP"); err != nil {
 		return Config{}, err
 	}
 
@@ -110,6 +146,21 @@ func required(name string) (string, error) {
 		return "", fmt.Errorf("%s is required", name)
 	}
 	return value, nil
+}
+
+func brokers(name string) ([]string, error) {
+	value, err := required(name)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(value, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+		if parts[i] == "" {
+			return nil, fmt.Errorf("%s must contain non-empty broker addresses", name)
+		}
+	}
+	return parts, nil
 }
 
 func duration(name string) (time.Duration, error) {

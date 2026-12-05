@@ -113,8 +113,10 @@ func TestCloseLogsTelemetryShutdownError(t *testing.T) {
 	var output bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&output, nil))
 	app := &App{logger: logger, telemetryShutdown: func(context.Context) error { return errors.New("export failed") }}
-	app.Close()
-	if !strings.Contains(output.String(), `"error":"export failed"`) {
-		t.Fatalf("missing shutdown error: %s", output.String())
+	if err := app.Close(context.Background()); err != nil {
+		t.Fatalf("optional telemetry failure should not fail service shutdown: %v", err)
+	}
+	if !strings.Contains(output.String(), `"error.type":"exporter_unavailable"`) {
+		t.Fatalf("missing safe telemetry shutdown warning: %s", output.String())
 	}
 }
