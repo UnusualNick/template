@@ -84,9 +84,11 @@ func Recover(logger *slog.Logger, internalErrorWriter ...func(http.ResponseWrite
 	}
 }
 
-// safePanicValue records only recognized runtime failure kinds. The original
-// error can include untrusted input (even when it implements runtime.Error), so
-// neither arbitrary text nor index values become log attributes.
+// SafePanicValue labels recognized runtime failure kinds without logging an
+// arbitrary panic payload or user-supplied values such as array indices.
+// Transport and worker recovery use the same redaction rule.
+func SafePanicValue(recovered any) string { return safePanicValue(recovered) }
+
 func safePanicValue(recovered any) string {
 	runtimeErr, ok := recovered.(runtime.Error)
 	if !ok {

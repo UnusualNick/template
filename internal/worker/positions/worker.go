@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/UnusualNick/template/internal/domain"
+	"github.com/UnusualNick/template/internal/observability"
 )
 
 //go:generate go run go.uber.org/mock/mockgen -source=worker.go -destination=mocks_test.go -package=positions -mock_names=StaleTrips=MockStaleTrips,PositionRequester=MockPositionRequester
@@ -37,24 +39,22 @@ const (
 	ResultQueued    = "queued"
 	ResultDuplicate = "duplicate"
 	ResultDropped   = "dropped"
+	ResultCancelled = "cancelled"
 	ResultSuccess   = "success"
 	ResultError     = "error"
 )
 
-// Hooks are optional, synchronous observations. Callbacks must not block or
-// call Worker methods (gauge callbacks run under locks for ordered updates).
-// Queue depth counts physical queued entries, including canceled entries that
-// have not yet been consumed. Workers active counts executing requests.
+// Hooks must not block or call Worker methods: gauge callbacks run under locks
+// to preserve ordering. Queue depth includes invalidated entries until consumed.
 type Hooks struct {
 	OnStaleCheck    func(result string) // queued, duplicate, dropped
 	OnQueueDepth    func(int)
 	OnWorkersActive func(int)
-	OnRequest       func(result string, duration time.Duration) // success, error, dropped
+	OnRequest       func(result string, duration time.Duration) // success, error, cancelled
 	OnScanError     func(error)
 }
 
-// Config controls the scanner, capacity and per-request HTTP timeout. Tick and
-// Now are optional clock overrides intended for deterministic tests.
+// Tick and Now override the clock for deterministic tests.
 type Config struct {
 	Interval       time.Duration
 	StaleAfter     time.Duration
@@ -70,14 +70,16 @@ type Config struct {
 var (
 	ErrNotStarted     = errors.New("positions worker not started")
 	ErrAlreadyStarted = errors.New("positions worker already started")
+	errWorkerPanic    = errors.New("positions worker panic")
 )
 
 const tracerName = "github.com/UnusualNick/template/internal/worker/positions"
 
 type entry struct {
-	trip     domain.Trip
-	scanSpan trace.SpanContext  // a link, never a parent of the async worker span
-	cancel   context.CancelFunc // set while executing; guarded by Worker.mu
+	trip        domain.Trip
+	scanSpan    trace.SpanContext  // a link, never a parent of the async worker span
+	cancel      context.CancelFunc // set while executing; guarded by Worker.mu
+	invalidated bool               // guarded by Worker.mu
 }
 
 // Worker owns one scanner and a fixed number of request goroutines. Start may
@@ -148,12 +150,18 @@ func (w *Worker) Start(ctx context.Context) error {
 	for range w.cfg.Workers {
 		go func() {
 			defer workers.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					w.logPanic(workCtx, "positions worker stopped after panic", "worker", uuid.Nil, recovered)
+				}
+			}()
 			w.runWorker(workCtx)
 		}()
 	}
 	go w.scan(scanCtx)
 	go func() {
 		workers.Wait()
+		scanStop()
 		workStop()
 		close(w.done)
 	}()
@@ -190,6 +198,7 @@ func (w *Worker) PositionArrived(tripID uuid.UUID) {
 	delete(w.pending, tripID)
 	var cancel context.CancelFunc
 	if item != nil {
+		item.invalidated = true
 		cancel = item.cancel
 	}
 	w.mu.Unlock()
@@ -200,6 +209,11 @@ func (w *Worker) PositionArrived(tripID uuid.UUID) {
 
 func (w *Worker) scan(ctx context.Context) {
 	defer close(w.queue) // scanner is the sole producer
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			w.logPanic(ctx, "positions scanner stopped after panic", "scan", uuid.Nil, recovered)
+		}
+	}()
 	var ticks <-chan time.Time
 	if w.cfg.Tick != nil {
 		ticks = w.cfg.Tick
@@ -227,6 +241,24 @@ func (w *Worker) scan(ctx context.Context) {
 func (w *Worker) scanOnce(ctx context.Context) {
 	scanCtx, span := otel.Tracer(tracerName).Start(ctx, "positions.scan")
 	defer span.End()
+	scanErrorHookCalled := false
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			span.SetAttributes(attribute.String("error.type", "panic"))
+			span.SetStatus(codes.Error, "panic")
+			w.logPanic(scanCtx, "positions scan panicked", "scan", uuid.Nil, recovered)
+			if w.cfg.Hooks.OnScanError != nil && !scanErrorHookCalled {
+				func() {
+					defer func() {
+						if hookPanic := recover(); hookPanic != nil {
+							w.logPanic(scanCtx, "positions scan observation panicked", "metric", uuid.Nil, hookPanic)
+						}
+					}()
+					w.cfg.Hooks.OnScanError(errWorkerPanic)
+				}()
+			}
+		}
+	}()
 	trips, err := w.source.ListStale(scanCtx, w.cfg.Now().Add(-w.cfg.StaleAfter))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -235,8 +267,9 @@ func (w *Worker) scanOnce(ctx context.Context) {
 		category := errorType(err, "database_error")
 		span.SetAttributes(attribute.String("error.type", category))
 		span.SetStatus(codes.Error, category)
-		w.logger.WarnContext(scanCtx, "positions scan failed", "error.type", category)
+		w.logger.WarnContext(scanCtx, "positions scan failed", traceAttrs(scanCtx, "error.type", category)...)
 		if w.cfg.Hooks.OnScanError != nil {
+			scanErrorHookCalled = true
 			w.cfg.Hooks.OnScanError(err)
 		}
 		return
@@ -245,7 +278,7 @@ func (w *Worker) scanOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		w.enqueue(trip, span.SpanContext())
+		w.enqueue(scanCtx, trip, span.SpanContext())
 	}
 }
 
@@ -259,103 +292,163 @@ func errorType(err error, fallback string) string {
 	return fallback
 }
 
-func (w *Worker) enqueue(trip domain.Trip, scanSpan trace.SpanContext) {
-	w.mu.Lock()
-	if _, exists := w.pending[trip.ID]; exists {
-		w.mu.Unlock()
-		if w.cfg.Hooks.OnStaleCheck != nil {
-			w.cfg.Hooks.OnStaleCheck(ResultDuplicate)
+func (w *Worker) enqueue(ctx context.Context, trip domain.Trip, scanSpan trace.SpanContext) {
+	result := func() string {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if _, exists := w.pending[trip.ID]; exists {
+			return ResultDuplicate
 		}
-		return
-	}
-	item := &entry{trip: trip, scanSpan: scanSpan}
-	var dropped bool
-	select {
-	case w.queue <- item:
-		w.pending[trip.ID] = item
-	default:
-		dropped = true
-	}
-	if !dropped && w.cfg.Hooks.OnQueueDepth != nil {
-		w.cfg.Hooks.OnQueueDepth(len(w.queue))
-	}
-	w.mu.Unlock()
-	if dropped {
-		w.logger.Warn("positions queue full; dropping request", "trip_id", trip.ID)
-		if w.cfg.Hooks.OnStaleCheck != nil {
-			w.cfg.Hooks.OnStaleCheck(ResultDropped)
+		item := &entry{trip: trip, scanSpan: scanSpan}
+		select {
+		case w.queue <- item:
+			w.pending[trip.ID] = item
+			if w.cfg.Hooks.OnQueueDepth != nil {
+				w.cfg.Hooks.OnQueueDepth(len(w.queue))
+			}
+			return ResultQueued
+		default:
+			return ResultDropped
 		}
-		if w.cfg.Hooks.OnRequest != nil {
-			w.cfg.Hooks.OnRequest(ResultDropped, 0)
-		}
-		return
+	}()
+	if result == ResultDropped {
+		w.logger.WarnContext(ctx, "positions queue full; dropping request", traceAttrs(ctx, "trip_id", trip.ID)...)
 	}
 	if w.cfg.Hooks.OnStaleCheck != nil {
-		w.cfg.Hooks.OnStaleCheck(ResultQueued)
+		w.cfg.Hooks.OnStaleCheck(result)
 	}
 }
 
-func (w *Worker) observeActive(delta int) {
+func (w *Worker) observeActive(ctx context.Context, delta int) {
 	w.activeMu.Lock()
 	defer w.activeMu.Unlock()
 	w.active += delta
 	if w.cfg.Hooks.OnWorkersActive != nil {
-		w.cfg.Hooks.OnWorkersActive(w.active)
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					w.logPanic(ctx, "positions active-worker observation panicked", "metric", uuid.Nil, recovered)
+				}
+			}()
+			w.cfg.Hooks.OnWorkersActive(w.active)
+		}()
 	}
 }
 
 func (w *Worker) runWorker(ctx context.Context) {
 	for item := range w.queue {
+		w.processItem(ctx, item)
+	}
+}
+
+func (w *Worker) processItem(ctx context.Context, item *entry) {
+	started := time.Now()
+	taskCtx := ctx
+	var taskSpan trace.Span
+	var cancel context.CancelFunc
+	var err error
+	var active, skipped bool
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = errWorkerPanic
+			w.logPanic(taskCtx, "positions request panicked", "request", item.trip.ID, recovered)
+		}
+		if taskSpan != nil {
+			if err != nil {
+				category := errorType(err, "push_error")
+				if errors.Is(err, errWorkerPanic) {
+					category = "panic"
+				}
+				taskSpan.SetAttributes(attribute.String("error.type", category))
+				taskSpan.SetStatus(codes.Error, category)
+			}
+			taskSpan.End()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if active {
+			w.observeActive(taskCtx, -1)
+		}
 		w.mu.Lock()
-		if w.cfg.Hooks.OnQueueDepth != nil {
-			w.cfg.Hooks.OnQueueDepth(len(w.queue))
-		}
-		if w.pending[item.trip.ID] != item {
-			w.mu.Unlock()
-			continue
-		}
-		requestCtx, cancel := context.WithTimeout(ctx, w.cfg.RequestTimeout)
-		item.cancel = cancel
-		w.mu.Unlock()
-		started := time.Now()
-		options := []trace.SpanStartOption{trace.WithNewRoot()}
-		if item.scanSpan.IsValid() {
-			options = append(options, trace.WithLinks(trace.Link{SpanContext: item.scanSpan}))
-		}
-		taskCtx, taskSpan := otel.Tracer(tracerName).Start(requestCtx, "positions.request", options...)
-		w.observeActive(1)
-		var err error
-		if requestCtx.Err() == nil {
-			err = w.requester.RequestPosition(taskCtx, item.trip.ID, item.trip.DriverID)
-		} else {
-			err = requestCtx.Err()
-		}
-		elapsed := time.Since(started)
-		if err == nil && requestCtx.Err() != nil {
-			err = requestCtx.Err()
-		}
-		if err != nil {
-			category := errorType(err, "push_error")
-			taskSpan.SetAttributes(attribute.String("error.type", category))
-			taskSpan.SetStatus(codes.Error, category)
-		}
-		taskSpan.End()
-		cancel()
-		w.observeActive(-1)
-		w.mu.Lock()
+		invalidated := item.invalidated
 		if w.pending[item.trip.ID] == item {
 			delete(w.pending, item.trip.ID)
 		}
 		w.mu.Unlock()
+		if skipped && !invalidated && err == nil {
+			return
+		}
+		result := ResultSuccess
 		if err != nil {
-			w.logger.Warn("positions request failed", "trip_id", item.trip.ID, "error.type", errorType(err, "push_error"))
+			result = ResultError
+		}
+		if invalidated {
+			result = ResultCancelled
 		}
 		if w.cfg.Hooks.OnRequest != nil {
-			result := ResultSuccess
-			if err != nil {
-				result = ResultError
+			elapsed := time.Since(started)
+			if skipped {
+				elapsed = 0
 			}
-			w.cfg.Hooks.OnRequest(result, elapsed)
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						w.logPanic(taskCtx, "positions request observation panicked", "metric", item.trip.ID, recovered)
+					}
+				}()
+				w.cfg.Hooks.OnRequest(result, elapsed)
+			}()
 		}
+	}()
+
+	requestCtx, valid := func() (context.Context, bool) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.cfg.Hooks.OnQueueDepth != nil {
+			w.cfg.Hooks.OnQueueDepth(len(w.queue))
+		}
+		if w.pending[item.trip.ID] != item {
+			return nil, false
+		}
+		requestCtx, requestCancel := context.WithTimeout(ctx, w.cfg.RequestTimeout)
+		cancel = requestCancel
+		item.cancel = cancel
+		return requestCtx, true
+	}()
+	if !valid {
+		skipped = true
+		return
 	}
+	taskCtx = requestCtx
+	options := []trace.SpanStartOption{trace.WithNewRoot()}
+	if item.scanSpan.IsValid() {
+		options = append(options, trace.WithLinks(trace.Link{SpanContext: item.scanSpan}))
+	}
+	taskCtx, taskSpan = otel.Tracer(tracerName).Start(requestCtx, "positions.request", options...)
+	active = true
+	w.observeActive(taskCtx, 1)
+	if requestCtx.Err() == nil {
+		err = w.requester.RequestPosition(taskCtx, item.trip.ID, item.trip.DriverID)
+	} else {
+		err = requestCtx.Err()
+	}
+	if err == nil && requestCtx.Err() != nil {
+		err = requestCtx.Err()
+	}
+}
+
+func (w *Worker) logPanic(ctx context.Context, message, operation string, tripID uuid.UUID, recovered any) {
+	attrs := []any{"operation", operation, "panic.type", fmt.Sprintf("%T", recovered), "panic.value", observability.SafePanicValue(recovered), "stack", string(debug.Stack())}
+	if tripID != uuid.Nil {
+		attrs = append(attrs, "trip_id", tripID)
+	}
+	w.logger.ErrorContext(ctx, message, traceAttrs(ctx, attrs...)...)
+}
+
+func traceAttrs(ctx context.Context, attrs ...any) []any {
+	if span := trace.SpanFromContext(ctx).SpanContext(); span.IsValid() {
+		attrs = append(attrs, "trace_id", span.TraceID().String(), "span_id", span.SpanID().String())
+	}
+	return attrs
 }
