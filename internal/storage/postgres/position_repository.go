@@ -58,12 +58,15 @@ VALUES ($1, $2, $3, $4) RETURNING id`
 	return position, nil
 }
 
-func (r *TripRepository) ListPositions(ctx context.Context, tripID uuid.UUID) ([]domain.TripPosition, error) {
+func (r *TripRepository) ListPositions(ctx context.Context, tripID uuid.UUID, filter domain.PositionFilter) ([]domain.TripPosition, error) {
 	const query = `SELECT id, trip_id, latitude, longitude, recorded_at
-FROM trip_positions WHERE trip_id = $1 ORDER BY recorded_at, id`
+FROM trip_positions
+WHERE trip_id = $1 AND ($2::timestamptz IS NULL OR recorded_at >= $2)
+AND ($3::timestamptz IS NULL OR recorded_at <= $3)
+ORDER BY recorded_at, id LIMIT NULLIF($4::integer, 0)`
 	queryCtx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
-	rows, err := r.executors.Executor(ctx).Query(queryCtx, query, tripID)
+	rows, err := r.executors.Executor(ctx).Query(queryCtx, query, tripID, filter.From, filter.To, filter.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("list trip positions: %w", err)
 	}

@@ -13,5 +13,5 @@ import (
 type positionRepository interface {
 	GetByID(ctx context.Context, id uuid.UUID) (domain.Trip, error)
 	// ListPositions returns positions ordered by recorded_at ascending, then id.
-	ListPositions(ctx context.Context, tripID uuid.UUID) ([]domain.TripPosition, error)
+	ListPositions(ctx context.Context, tripID uuid.UUID, filter domain.PositionFilter) ([]domain.TripPosition, error)
 }

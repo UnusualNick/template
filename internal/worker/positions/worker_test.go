@@ -86,7 +86,6 @@ func TestScannerQueueDedupDropAndDrain(t *testing.T) {
 	checks := map[string]int{}
 	requests := map[string]int{}
 	observed := make(chan struct{}, 7)
-	dropped := make(chan struct{}, 2)
 	cfg := testConfig(ticks)
 	cfg.Hooks = Hooks{
 		OnStaleCheck: func(result string) { mu.Lock(); checks[result]++; mu.Unlock(); observed <- struct{}{} },
@@ -94,9 +93,6 @@ func TestScannerQueueDedupDropAndDrain(t *testing.T) {
 			mu.Lock()
 			requests[result]++
 			mu.Unlock()
-			if result == ResultDropped {
-				dropped <- struct{}{}
-			}
 		},
 	}
 	w, err := New(mockStale(t, func(_ context.Context, before time.Time) ([]domain.Trip, error) {
@@ -140,11 +136,8 @@ func TestScannerQueueDedupDropAndDrain(t *testing.T) {
 	for range 7 {
 		receive(t, observed)
 	}
-	for range 2 {
-		receive(t, dropped)
-	}
 	mu.Lock()
-	if checks[ResultQueued] != 2 || checks[ResultDuplicate] != 3 || checks[ResultDropped] != 2 || requests[ResultDropped] != 2 {
+	if checks[ResultQueued] != 2 || checks[ResultDuplicate] != 3 || checks[ResultDropped] != 2 || requests[ResultDropped] != 0 {
 		t.Errorf("checks=%v requests=%v", checks, requests)
 	}
 	mu.Unlock()
@@ -168,9 +161,11 @@ func TestPositionArrivalCancelsActiveAndOldTokenCannotDeleteNew(t *testing.T) {
 	allowFirst := make(chan struct{})
 	scanned := make(chan struct{}, 2)
 	queued := make(chan struct{}, 2)
+	results := make(chan string, 2)
 	var count atomic.Int32
 	cfg := testConfig(ticks)
 	cfg.QueueCapacity = 2
+	cfg.Hooks.OnRequest = func(result string, _ time.Duration) { results <- result }
 	cfg.Hooks.OnStaleCheck = func(result string) {
 		if result == ResultQueued {
 			queued <- struct{}{}
@@ -208,6 +203,9 @@ func TestPositionArrivalCancelsActiveAndOldTokenCannotDeleteNew(t *testing.T) {
 	if count.Load() != 2 {
 		t.Fatalf("requests=%d, want 2", count.Load())
 	}
+	if first, second := receive(t, results), receive(t, results); first != ResultCancelled || second != ResultSuccess {
+		t.Fatalf("request results=%q, %q, want cancelled, success", first, second)
+	}
 }
 
 func TestPositionArrivalSkipsQueuedEntry(t *testing.T) {
@@ -217,12 +215,20 @@ func TestPositionArrivalSkipsQueuedEntry(t *testing.T) {
 	started := make(chan uuid.UUID, 2)
 	release := make(chan struct{})
 	queued := make(chan struct{}, 2)
+	results := make(chan string, 2)
+	var canceledDuration time.Duration
 	var scans atomic.Int32
 	cfg := testConfig(ticks)
 	cfg.Hooks.OnStaleCheck = func(result string) {
 		if result == ResultQueued {
 			queued <- struct{}{}
 		}
+	}
+	cfg.Hooks.OnRequest = func(result string, duration time.Duration) {
+		if result == ResultCancelled {
+			canceledDuration = duration
+		}
+		results <- result
 	}
 	w, err := New(mockStale(t, func(context.Context, time.Time) ([]domain.Trip, error) {
 		if scans.Add(1) == 1 {
@@ -257,6 +263,34 @@ func TestPositionArrivalSkipsQueuedEntry(t *testing.T) {
 		t.Fatalf("canceled queued trip requested: %v", got)
 	default:
 	}
+	if first, second := receive(t, results), receive(t, results); first != ResultSuccess || second != ResultCancelled || canceledDuration != 0 {
+		t.Fatalf("results=%q,%q cancelled duration=%v", first, second, canceledDuration)
+	}
+}
+
+func TestClosedTickSourceReleasesScannerContext(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ticks := make(chan time.Time)
+	scanContexts := make(chan context.Context, 1)
+	w, err := New(mockStale(t, func(ctx context.Context, _ time.Time) ([]domain.Trip, error) {
+		scanContexts <- ctx
+		return nil, nil
+	}), mockRequester(t, func(context.Context, uuid.UUID, uuid.UUID) error { return nil }), testConfig(ticks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ticks <- time.Time{}
+	scanCtx := receive(t, scanContexts)
+	close(ticks)
+	receive(t, w.done)
+	receive(t, scanCtx.Done())
+	if err := scanCtx.Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("scanner context after workers exit = %v", err)
+	}
+	stopWorker(t, w)
 }
 
 func TestScannerCancellationDrainsRequestsAndPreservesContextValues(t *testing.T) {
@@ -486,8 +520,10 @@ func TestScannerLinkToAsyncRequestAndRedactedErrors(t *testing.T) {
 	if push.Parent.SpanID() != worker.SpanContext.SpanID() || push.SpanContext.TraceID() != worker.SpanContext.TraceID() {
 		t.Error("gateway push must be a child of the worker task span")
 	}
-	if strings.Contains(logs.String(), "secret") || !strings.Contains(logs.String(), "error.type=database_error") || !strings.Contains(logs.String(), "error.type=push_error") {
-		t.Errorf("logs must contain bounded error types but no DSN or payload: %s", logs.String())
+	if strings.Contains(logs.String(), "secret") || !strings.Contains(logs.String(), "error.type=database_error") || strings.Contains(logs.String(), "error.type=push_error") ||
+		!strings.Contains(logs.String(), "trace_id="+got["scan.failed"].SpanContext.TraceID().String()) ||
+		!strings.Contains(logs.String(), "span_id="+got["scan.failed"].SpanContext.SpanID().String()) {
+		t.Errorf("scan log must contain trace context and bounded error type, without DSN or duplicate push log: %s", logs.String())
 	}
 	for _, span := range got {
 		if strings.Contains(span.Status.Description, "secret") {
@@ -498,6 +534,145 @@ func TestScannerLinkToAsyncRequestAndRedactedErrors(t *testing.T) {
 				t.Errorf("trip UUID leaked into span %s attribute %s", span.Name, attr.Key)
 			}
 		}
+	}
+}
+
+func TestQueueDropLogHasScanTraceAndNoRequestMetric(t *testing.T) {
+	provider := sdktrace.NewTracerProvider()
+	defer func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	ctx, span := provider.Tracer("test").Start(context.Background(), "scan")
+	defer span.End()
+	var logs bytes.Buffer
+	var checks, requests []string
+	cfg := testConfig(nil)
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	cfg.Hooks.OnStaleCheck = func(result string) { checks = append(checks, result) }
+	cfg.Hooks.OnRequest = func(result string, _ time.Duration) { requests = append(requests, result) }
+	w, err := New(mockStale(t, func(context.Context, time.Time) ([]domain.Trip, error) { return nil, nil }),
+		mockRequester(t, func(context.Context, uuid.UUID, uuid.UUID) error { return nil }), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.enqueue(ctx, trip(), span.SpanContext())
+	w.enqueue(ctx, trip(), span.SpanContext())
+	if len(checks) != 2 || checks[0] != ResultQueued || checks[1] != ResultDropped || len(requests) != 0 {
+		t.Errorf("checks=%v requests=%v", checks, requests)
+	}
+	if text := logs.String(); !strings.Contains(text, "trace_id="+span.SpanContext().TraceID().String()) ||
+		!strings.Contains(text, "span_id="+span.SpanContext().SpanID().String()) {
+		t.Errorf("queue log missing scan trace context: %s", text)
+	}
+}
+
+func TestRequestPanicRecoversAndDrainsFollowingTask(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	original := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer func() {
+		otel.SetTracerProvider(original)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	ticks := make(chan time.Time)
+	first, second := trip(), trip()
+	var logs bytes.Buffer
+	var count atomic.Int32
+	results := make(chan string, 2)
+	var activeMu sync.Mutex
+	var active []int
+	cfg := testConfig(ticks)
+	cfg.QueueCapacity = 2
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	cfg.Hooks.OnRequest = func(result string, _ time.Duration) { results <- result }
+	cfg.Hooks.OnWorkersActive = func(n int) {
+		activeMu.Lock()
+		defer activeMu.Unlock()
+		active = append(active, n)
+	}
+	w, err := New(mockStale(t, func(context.Context, time.Time) ([]domain.Trip, error) {
+		return []domain.Trip{first, second}, nil
+	}), mockRequester(t, func(_ context.Context, id, _ uuid.UUID) error {
+		count.Add(1)
+		if id == first.ID {
+			panic("private outbound payload")
+		}
+		return nil
+	}), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ticks <- time.Time{}
+	if firstResult, secondResult := receive(t, results), receive(t, results); firstResult != ResultError || secondResult != ResultSuccess {
+		t.Fatalf("results=%q,%q", firstResult, secondResult)
+	}
+	stopWorker(t, w)
+	if count.Load() != 2 || len(w.pending) != 0 {
+		t.Fatalf("calls=%d pending=%d", count.Load(), len(w.pending))
+	}
+	activeMu.Lock()
+	if len(active) != 4 || active[0] != 1 || active[1] != 0 || active[2] != 1 || active[3] != 0 {
+		t.Errorf("active worker transitions=%v", active)
+	}
+	activeMu.Unlock()
+	if text := logs.String(); strings.Contains(text, "private outbound payload") || !strings.Contains(text, "panic.value=[redacted]") || !strings.Contains(text, "stack=") || !strings.Contains(text, "trace_id=") || !strings.Contains(text, "span_id=") || strings.Count(text, "positions request panicked") != 1 {
+		t.Errorf("panic log missing sanitized context or stack: %s", text)
+	}
+	var panicked bool
+	for _, span := range exporter.GetSpans() {
+		if span.Name == "positions.request" && span.Status.Description == "panic" {
+			panicked = true
+		}
+	}
+	if !panicked {
+		t.Error("request panic not recorded on task span")
+	}
+}
+
+func TestScanPanicRecoversForNextTick(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ticks := make(chan time.Time)
+	var count atomic.Int32
+	var logs bytes.Buffer
+	results := make(chan string, 1)
+	scanErrors := make(chan error, 1)
+	cfg := testConfig(ticks)
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	cfg.Hooks.OnScanError = func(err error) { scanErrors <- err }
+	cfg.Hooks.OnRequest = func(result string, _ time.Duration) { results <- result }
+	w, err := New(mockStale(t, func(context.Context, time.Time) ([]domain.Trip, error) {
+		if count.Add(1) == 1 {
+			panic("secret database connection")
+		}
+		return []domain.Trip{trip()}, nil
+	}), mockRequester(t, func(context.Context, uuid.UUID, uuid.UUID) error { return nil }), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ticks <- time.Time{}
+	if got := receive(t, scanErrors); !errors.Is(got, errWorkerPanic) {
+		t.Errorf("scan error=%v", got)
+	}
+	ticks <- time.Time{}
+	if got := receive(t, results); got != ResultSuccess {
+		t.Errorf("result=%q", got)
+	}
+	stopWorker(t, w)
+	if text := logs.String(); strings.Contains(text, "secret database connection") || !strings.Contains(text, "panic.value=[redacted]") || !strings.Contains(text, "stack=") {
+		t.Errorf("scan panic log not sanitized: %s", text)
 	}
 }
 

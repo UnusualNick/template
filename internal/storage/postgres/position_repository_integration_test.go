@@ -88,6 +88,7 @@ func TestPositionRepositoryTransactionsAndStaleness(t *testing.T) {
 	assertPositionRollback(t, ctx, manager, repo, first)
 
 	assertOlderPositionAndStaleness(t, ctx, manager, repo, first, started, cutoff)
+	assertPositionFilters(t, ctx, repo, trip.ID, started)
 	assertFinishedPosition(t, ctx, repo, trip.ID)
 }
 
@@ -109,7 +110,7 @@ func assertPositionRollback(t *testing.T, ctx context.Context, manager *TxManage
 	if err != nil || got.LastPositionAt != nil {
 		t.Fatalf("rollback must restore last_position_at: %v, %v", got.LastPositionAt, err)
 	}
-	positions, err := repo.ListPositions(ctx, position.TripID)
+	positions, err := repo.ListPositions(ctx, position.TripID, domain.PositionFilter{})
 	if err != nil || len(positions) != 0 {
 		t.Fatalf("rollback must remove position: %+v, %v", positions, err)
 	}
@@ -142,13 +143,35 @@ func assertOlderPositionAndStaleness(t *testing.T, ctx context.Context, manager 
 	if err != nil || got.LastPositionAt == nil || !got.LastPositionAt.Equal(first.RecordedAt) {
 		t.Fatalf("last_position_at must stay at newest sample: %v, err=%v", got.LastPositionAt, err)
 	}
-	positions, err := repo.ListPositions(ctx, first.TripID)
+	positions, err := repo.ListPositions(ctx, first.TripID, domain.PositionFilter{})
 	if err != nil || len(positions) != 2 || !positions[0].RecordedAt.Equal(olderAt) || !positions[1].RecordedAt.Equal(first.RecordedAt) {
 		t.Fatalf("positions not ordered by recorded_at: %+v, err=%v", positions, err)
 	}
 	stale, err := repo.ListStale(ctx, cutoff)
 	if err != nil || containsTrip(stale, first.TripID) {
 		t.Fatalf("newest position should determine staleness: found=%t err=%v", containsTrip(stale, first.TripID), err)
+	}
+}
+
+func assertPositionFilters(t *testing.T, ctx context.Context, repo *TripRepository, tripID uuid.UUID, started time.Time) {
+	t.Helper()
+	older := started.Add(15 * time.Minute)
+	newer := started.Add(90 * time.Minute)
+	for _, tc := range []struct {
+		name   string
+		filter domain.PositionFilter
+		want   time.Time
+	}{
+		{name: "inclusive start and end", filter: domain.PositionFilter{From: &newer, To: &newer}, want: newer},
+		{name: "inclusive end", filter: domain.PositionFilter{To: &older}, want: older},
+		{name: "limit after filtering", filter: domain.PositionFilter{From: &older, Limit: 1}, want: older},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			positions, err := repo.ListPositions(ctx, tripID, tc.filter)
+			if err != nil || len(positions) != 1 || !positions[0].RecordedAt.Equal(tc.want) {
+				t.Fatalf("filtered positions = %+v, %v; want one at %v", positions, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -167,7 +190,7 @@ func assertFinishedPosition(t *testing.T, ctx context.Context, repo *TripReposit
 	if err != nil || containsTrip(stale, tripID) {
 		t.Fatalf("completed trip should not be stale: found=%t err=%v", containsTrip(stale, tripID), err)
 	}
-	positions, err := repo.ListPositions(ctx, tripID)
+	positions, err := repo.ListPositions(ctx, tripID, domain.PositionFilter{})
 	if err != nil || len(positions) != 2 {
 		t.Fatalf("completed trip route should remain readable: %+v err=%v", positions, err)
 	}

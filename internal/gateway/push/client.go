@@ -1,15 +1,11 @@
-// Package push sends position requests to the Push Service over HTTP.
+// Package push sends position requests to the Push Service over gRPC.
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -17,160 +13,193 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	grpcCodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/UnusualNick/template/internal/generated/push/v1"
 )
 
-const (
-	tracerName       = "github.com/UnusualNick/template/internal/gateway/push"
-	maxResponseDrain = 64 << 10
-)
+const tracerName = "github.com/UnusualNick/template/internal/gateway/push"
 
 var (
 	ErrTransport        = errors.New("push service transport failure")
-	ErrUnexpectedStatus = errors.New("push service rejected request")
 	ErrRateLimited      = errors.New("push service rate limited request")
 	ErrUnavailable      = errors.New("push service unavailable")
+	ErrDeadlineExceeded = errors.New("push service deadline exceeded")
 )
 
-// StatusError reports an unsuccessful HTTP response without retaining its body.
-// Use errors.Is to distinguish rate limits, unavailability, and other rejections.
-type StatusError struct {
-	StatusCode int
-}
+// RPCError does not expose upstream status messages, which may contain private data.
+type RPCError struct{ Code grpcCodes.Code }
 
-func (e *StatusError) Error() string {
-	return fmt.Sprintf("push service returned HTTP %d", e.StatusCode)
-}
+func (e *RPCError) Error() string { return "push service RPC failed: " + grpcCodeName(e.Code) }
 
-func (e *StatusError) Unwrap() error {
-	switch {
-	case e.StatusCode == http.StatusTooManyRequests:
-		return ErrRateLimited
-	case e.StatusCode >= http.StatusInternalServerError:
+func (e *RPCError) GRPCStatus() *status.Status { return status.New(e.Code, e.Error()) }
+
+func (e *RPCError) Unwrap() error {
+	switch e.Code {
+	case grpcCodes.Unavailable:
 		return ErrUnavailable
+	case grpcCodes.DeadlineExceeded:
+		return errors.Join(ErrDeadlineExceeded, context.DeadlineExceeded)
+	case grpcCodes.Canceled:
+		return context.Canceled
+	case grpcCodes.ResourceExhausted:
+		return ErrRateLimited
 	default:
-		return ErrUnexpectedStatus
+		return ErrTransport
 	}
 }
 
-// Client owns its HTTP client configuration. CloseIdleConnections releases idle
-// connections when the gateway is shut down; it does not close in-flight calls.
+// Client owns one reusable gRPC connection and its PushService client.
 type Client struct {
-	endpoint string
-	http     *http.Client
+	conn     *grpc.ClientConn
+	client   pushv1.PushServiceClient
+	timeout  time.Duration
+	logger   *slog.Logger
+	duration metric.Float64Histogram
 }
 
-// New constructs a gateway with a required timeout. A supplied HTTP client is
-// copied rather than modified, so callers may inject a test transport safely.
-// Redirects are not followed: each RequestPosition makes exactly one HTTP call.
-func New(baseURL string, timeout time.Duration, optionalClient ...*http.Client) (*Client, error) {
+// New constructs a gateway for a gRPC target (host:port). The local Push stub
+// uses plaintext; a secure deployment must pass its own transport credentials
+// via grpc.WithTransportCredentials. Additional dial options allow bufconn tests.
+// grpc.NewClient does not dial until the first call; Close releases the connection.
+func New(addr string, timeout time.Duration, opts ...grpc.DialOption) (*Client, error) {
+	if strings.TrimSpace(addr) == "" {
+		return nil, errors.New("push service gRPC address must not be empty")
+	}
 	if timeout <= 0 {
 		return nil, errors.New("push service timeout must be positive")
 	}
-	if len(optionalClient) > 1 {
-		return nil, errors.New("push service accepts at most one HTTP client")
+	options := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, opts...)
+	conn, err := grpc.NewClient(addr, options...)
+	if err != nil {
+		return nil, fmt.Errorf("create push service gRPC connection: %w", err)
 	}
-	base, err := url.Parse(baseURL)
-	if err != nil || base == nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" {
-		return nil, errors.New("push service base URL must be an absolute HTTP(S) URL without credentials, query or fragment")
+	duration, err := otel.Meter(tracerName).Float64Histogram("rpc.client.duration", metric.WithUnit("s"))
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("create push RPC duration histogram: %w", err)
 	}
-	base.Path = strings.TrimSuffix(base.Path, "/") + "/api/v1/push"
-	base.RawPath = ""
-
-	var httpClient http.Client
-	if len(optionalClient) == 1 && optionalClient[0] != nil {
-		httpClient = *optionalClient[0]
-	} else {
-		// A private transport keeps this gateway's idle connections independent
-		// of the process-wide default HTTP client.
-		httpClient.Transport = http.DefaultTransport.(*http.Transport).Clone()
-	}
-	httpClient.Timeout = timeout
-	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{endpoint: base.String(), http: &httpClient}, nil
+	return &Client{conn: conn, client: pushv1.NewPushServiceClient(conn), timeout: timeout, logger: slog.Default(), duration: duration}, nil
 }
 
 // RequestPosition asks Push Service to request the driver's position for a trip.
-// It does not retry, including on rate limits and temporary unavailability.
+// Each call has its own deadline and request ID; failures are not retried.
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "push.request_position", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
-	span.SetAttributes(attribute.String("http.request.method", http.MethodPost))
+	span.SetAttributes(attribute.String("rpc.system", "grpc"), attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName))
 
 	requestID, err := uuid.NewRandom()
 	if err != nil {
 		recordSpanFailure(span, "request_preparation")
 		return fmt.Errorf("create push request ID: %w", err)
 	}
-	body, err := json.Marshal(struct {
-		RequestID   uuid.UUID `json:"request_id"`
-		RecipientID uuid.UUID `json:"recipient_id"`
-		Kind        string    `json:"kind"`
-		Data        struct {
-			TripID uuid.UUID `json:"trip_id"`
-		} `json:"data"`
-	}{
-		RequestID:   requestID,
-		RecipientID: driverID,
-		Kind:        "REQUEST_POSITION",
-		Data: struct {
-			TripID uuid.UUID `json:"trip_id"`
-		}{TripID: tripID},
-	})
-	if err != nil {
-		recordSpanFailure(span, "request_preparation")
-		return fmt.Errorf("encode push request: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
-	if err != nil {
-		recordSpanFailure(span, "request_preparation")
-		return fmt.Errorf("create push HTTP request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
-	// The gateway must propagate W3C trace context even if observability.Init
-	// has not yet configured the global propagator.
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	md, _ := metadata.FromOutgoingContext(ctx)
+	md = md.Copy()
+	carrier := metadataCarrier{md}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	// Preserve trace propagation even when the global propagator is not configured.
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	ctx = metadata.NewOutgoingContext(ctx, md)
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		recordSpanFailure(span, "transport")
-		return fmt.Errorf("%w: %w", ErrTransport, err)
+	request := &pushv1.SendPushRequest{
+		RequestId: requestID.String(), RecipientId: driverID.String(),
+		Kind: pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
+		Data: map[string]string{"trip_id": tripID.String()},
 	}
-	defer resp.Body.Close()
-	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
-	// Drain up to a bounded limit for connection reuse. A larger response will
-	// be discarded by closing its body; neither it nor the URL is recorded.
-	_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrain))
-	if resp.StatusCode != http.StatusAccepted {
-		statusErr := &StatusError{StatusCode: resp.StatusCode}
-		switch statusErr.Unwrap() {
-		case ErrRateLimited:
-			recordSpanFailure(span, "rate_limited")
-		case ErrUnavailable:
-			recordSpanFailure(span, "unavailable")
-		default:
-			recordSpanFailure(span, "unexpected_status")
-		}
-		return statusErr
+	started := time.Now()
+	_, err = c.client.SendPush(ctx, request)
+	code := status.Code(err)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		code = status.FromContextError(err).Code()
 	}
-	if drainErr != nil {
-		recordSpanFailure(span, "transport")
-		return fmt.Errorf("%w: drain response: %w", ErrTransport, drainErr)
+	codeName := grpcCodeName(code)
+	c.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(
+		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
+		attribute.String("rpc.grpc.status_code", codeName),
+	))
+	span.SetAttributes(attribute.String("rpc.grpc.status_code", codeName))
+	if err == nil {
+		return nil
 	}
-	return nil
+	category := strings.ToLower(codeName)
+	recordSpanFailure(span, category)
+	// Never log the upstream error text, recipient ID, trip ID, or request ID.
+	logger := c.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if code == grpcCodes.Unavailable || code == grpcCodes.DeadlineExceeded || code == grpcCodes.ResourceExhausted {
+		logger.WarnContext(ctx, "push service RPC failed", "rpc.method", pushv1.PushService_SendPush_FullMethodName, "rpc.grpc.status_code", codeName, "error.type", category)
+	} else {
+		logger.ErrorContext(ctx, "push service RPC failed", "rpc.method", pushv1.PushService_SendPush_FullMethodName, "rpc.grpc.status_code", codeName, "error.type", category)
+	}
+	return &RPCError{Code: code}
 }
 
-// A fixed error category prevents downstream response bodies, URLs, and IDs
-// from entering the telemetry stream through exception attributes.
+// Close releases the single connection after in-flight worker calls have drained.
+func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
 func recordSpanFailure(span trace.Span, category string) {
 	span.SetAttributes(attribute.String("error.type", category))
 	span.RecordError(errors.New(category))
 	span.SetStatus(codes.Error, category)
 }
 
-// CloseIdleConnections releases idle connections owned by this client.
-func (c *Client) CloseIdleConnections() {
-	c.http.CloseIdleConnections()
+func grpcCodeName(code grpcCodes.Code) string {
+	switch code {
+	case grpcCodes.DeadlineExceeded:
+		return "DEADLINE_EXCEEDED"
+	case grpcCodes.ResourceExhausted:
+		return "RESOURCE_EXHAUSTED"
+	case grpcCodes.InvalidArgument:
+		return "INVALID_ARGUMENT"
+	case grpcCodes.FailedPrecondition:
+		return "FAILED_PRECONDITION"
+	case grpcCodes.AlreadyExists:
+		return "ALREADY_EXISTS"
+	case grpcCodes.PermissionDenied:
+		return "PERMISSION_DENIED"
+	case grpcCodes.Unauthenticated:
+		return "UNAUTHENTICATED"
+	case grpcCodes.OutOfRange:
+		return "OUT_OF_RANGE"
+	case grpcCodes.DataLoss:
+		return "DATA_LOSS"
+	default:
+		return strings.ToUpper(code.String())
+	}
+}
+
+type metadataCarrier struct{ metadata.MD }
+
+func (c metadataCarrier) Get(key string) string {
+	values := c.MD.Get(key)
+	if len(values) != 0 {
+		return values[0]
+	}
+	return ""
+}
+
+func (c metadataCarrier) Set(key, value string) { c.MD.Set(key, value) }
+func (c metadataCarrier) Keys() []string {
+	keys := make([]string, 0, len(c.MD))
+	for key := range c.MD {
+		keys = append(keys, key)
+	}
+	return keys
 }

@@ -1,321 +1,315 @@
 package push
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"fmt"
+	"log/slog"
+	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	grpcCodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	pushv1 "github.com/UnusualNick/template/internal/generated/push/v1"
 )
 
-func TestRequestPositionAccepted(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
-	previousProvider := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(previousProvider)
-		_ = provider.Shutdown(context.Background())
-	})
-	tripID, driverID := uuid.New(), uuid.New()
-	var received []uuid.UUID
-	var traceparents []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/prefix/api/v1/push" || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
-			t.Errorf("unexpected HTTP request: %s %s, content-type %q", r.Method, r.URL.Path, r.Header.Get("Content-Type"))
-		}
-		traceparents = append(traceparents, r.Header.Get("Traceparent"))
-		var payload struct {
-			RequestID   uuid.UUID `json:"request_id"`
-			RecipientID uuid.UUID `json:"recipient_id"`
-			Kind        string    `json:"kind"`
-			Data        struct {
-				TripID uuid.UUID `json:"trip_id"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Errorf("decode request: %v", err)
-		}
-		if payload.RequestID == uuid.Nil || payload.RecipientID != driverID || payload.Data.TripID != tripID || payload.Kind != "REQUEST_POSITION" {
-			t.Errorf("invalid payload: %+v", payload)
-		}
-		received = append(received, payload.RequestID)
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte("accepted"))
-	}))
-	defer server.Close()
-	client, err := New(server.URL+"/prefix/", time.Second)
+func testHistogram(t *testing.T) metric.Float64Histogram {
+	t.Helper()
+	h, err := otel.Meter(tracerName).Float64Histogram("rpc.client.duration", metric.WithUnit("s"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.CloseIdleConnections()
+	return h
+}
+
+func TestRequestPositionMockPayloadDeadlineAndNoRetry(t *testing.T) {
+	tripID, driverID := uuid.New(), uuid.New()
+	mock := NewMockPushServiceClient(gomock.NewController(t))
+	var ids []string
+	mock.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+		deadline, hasDeadline := ctx.Deadline()
+		remaining := time.Until(deadline)
+		if !hasDeadline || remaining <= 0 || remaining > time.Second {
+			t.Errorf("expected per-RPC one-second deadline, got %v, present %v", deadline, hasDeadline)
+		}
+		if _, err := uuid.Parse(req.GetRequestId()); err != nil {
+			t.Errorf("request_id must be a UUID: %q", req.GetRequestId())
+		}
+		if req.GetRecipientId() != driverID.String() || req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION || req.GetData()["trip_id"] != tripID.String() || len(req.GetData()) != 1 {
+			t.Errorf("incorrect Push proto request: %+v", req)
+		}
+		ids = append(ids, req.GetRequestId())
+		return &pushv1.SendPushResponse{MessageId: "accepted"}, nil
+	}).Times(2)
+	client := &Client{client: mock, timeout: time.Second, duration: testHistogram(t)}
+	for range 2 {
+		if err := client.RequestPosition(context.Background(), tripID, driverID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("expected unique request IDs across calls, got %v", ids)
+	}
+}
+
+func TestRequestPositionStatusRedactionLogsMetricsAndSpans(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	oldMeterProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	traceExporter := tracetest.NewInMemoryExporter()
+	traceProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExporter))
+	oldTraceProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(traceProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(oldMeterProvider)
+		otel.SetTracerProvider(oldTraceProvider)
+		_ = meterProvider.Shutdown(context.Background())
+		_ = traceProvider.Shutdown(context.Background())
+	})
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	h := testHistogram(t)
+	cases := []struct {
+		code grpcCodes.Code
+		name string
+		want error
+	}{
+		{grpcCodes.Unavailable, "UNAVAILABLE", ErrUnavailable},
+		{grpcCodes.DeadlineExceeded, "DEADLINE_EXCEEDED", ErrDeadlineExceeded},
+		{grpcCodes.ResourceExhausted, "RESOURCE_EXHAUSTED", ErrRateLimited},
+		{grpcCodes.InvalidArgument, "INVALID_ARGUMENT", ErrTransport},
+	}
+	for _, tc := range cases {
+		mock := NewMockPushServiceClient(gomock.NewController(t))
+		mock.EXPECT().SendPush(gomock.Any(), gomock.Any()).Return(nil, status.Error(tc.code, "private upstream payload /secret?id=abc"))
+		client := &Client{client: mock, timeout: time.Second, logger: logger, duration: h}
+		err := client.RequestPosition(context.Background(), uuid.New(), uuid.New())
+		if !errors.Is(err, tc.want) || status.Code(err) != tc.code || strings.Contains(err.Error(), "private") {
+			t.Errorf("code %s: unexpected error %v", tc.code, err)
+		}
+	}
+	if strings.Contains(logs.String(), "private") || !strings.Contains(logs.String(), `"rpc.grpc.status_code":"RESOURCE_EXHAUSTED"`) || !strings.Contains(logs.String(), `"rpc.grpc.status_code":"DEADLINE_EXCEEDED"`) {
+		t.Errorf("logs must classify and redact upstream error text: %s", logs.String())
+	}
+	spans := traceExporter.GetSpans()
+	if len(spans) != len(cases) {
+		t.Fatalf("expected %d client spans, got %d", len(cases), len(spans))
+	}
+	for _, s := range spans {
+		if s.SpanKind != trace.SpanKindClient || s.Status.Code != codes.Error {
+			t.Errorf("expected errored client span: %+v", s)
+		}
+		for _, a := range s.Attributes {
+			if strings.Contains(a.Value.Emit(), "private") {
+				t.Errorf("upstream error leaked to span: %+v", a)
+			}
+		}
+		for _, event := range s.Events {
+			for _, a := range event.Attributes {
+				if strings.Contains(a.Value.Emit(), "private") {
+					t.Errorf("upstream error leaked to span event: %+v", a)
+				}
+			}
+		}
+	}
+	assertRPCDurationStatuses(t, reader, []string{"UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "INVALID_ARGUMENT"})
+}
+
+func assertRPCDurationStatuses(t *testing.T, reader *sdkmetric.ManualReader, expected []string) {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatal(err)
+	}
+	observed := make(map[string]bool)
+	for _, scope := range data.ScopeMetrics {
+		for _, entry := range scope.Metrics {
+			if entry.Name != "rpc.client.duration" || entry.Unit != "s" {
+				continue
+			}
+			histogram, ok := entry.Data.(metricdata.Histogram[float64])
+			if !ok {
+				t.Fatalf("wrong duration metric type: %T", entry.Data)
+			}
+			for _, point := range histogram.DataPoints {
+				if point.Count != 1 || point.Attributes.Len() != 2 || point.Sum < 0 {
+					t.Errorf("invalid RPC duration point %+v", point)
+				}
+				if value, ok := point.Attributes.Value(attribute.Key("rpc.method")); !ok || value.AsString() != pushv1.PushService_SendPush_FullMethodName {
+					t.Errorf("missing constant RPC method label: %+v", point.Attributes)
+				}
+				if value, ok := point.Attributes.Value(attribute.Key("rpc.grpc.status_code")); ok {
+					observed[value.AsString()] = true
+				}
+			}
+		}
+	}
+	for _, name := range expected {
+		if !observed[name] {
+			t.Errorf("missing histogram status code %s: %v", name, observed)
+		}
+	}
+}
+
+func TestRequestPositionRespectsTimeoutAndCallerCancellation(t *testing.T) {
+	mock := NewMockPushServiceClient(gomock.NewController(t))
+	mock.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}).Times(2)
+	client := &Client{client: mock, timeout: 15 * time.Millisecond, duration: testHistogram(t)}
+	started := time.Now()
+	err := client.RequestPosition(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrDeadlineExceeded) || !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+		t.Fatalf("expected bounded deadline error, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = client.RequestPosition(ctx, uuid.New(), uuid.New())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller cancellation, got %v", err)
+	}
+}
+
+func TestRequestPositionBufconnReusesConnectionAndPropagatesTrace(t *testing.T) {
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	service := NewMockPushServiceServer(gomock.NewController(t))
+	var observed struct {
+		sync.Mutex
+		requests []*pushv1.SendPushRequest
+		parents  []string
+	}
+	service.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		incoming, _ := metadata.FromIncomingContext(ctx)
+		observed.Lock()
+		observed.requests = append(observed.requests, req)
+		observed.parents = append(observed.parents, incoming.Get("traceparent")...)
+		observed.Unlock()
+		return &pushv1.SendPushResponse{MessageId: "message-id"}, nil
+	}).Times(2)
+	// The generated server interface requires a package-private embed method.
+	// Use its test-only unsafe embed; GoMock supplies the actual RPC implementation.
+	pushv1.RegisterPushServiceServer(server, &struct {
+		pushv1.UnsafePushServiceServer
+		*MockPushServiceServer
+	}{MockPushServiceServer: service})
+	serverDone := make(chan struct{})
+	go func() { defer close(serverDone); _ = server.Serve(listener) }()
+	t.Cleanup(func() { server.Stop(); _ = listener.Close(); <-serverDone })
+
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousMeter := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	traceExporter := tracetest.NewInMemoryExporter()
+	traceProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExporter))
+	previousTracer := otel.GetTracerProvider()
+	otel.SetTracerProvider(traceProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousMeter)
+		otel.SetTracerProvider(previousTracer)
+		_ = meterProvider.Shutdown(context.Background())
+		_ = traceProvider.Shutdown(context.Background())
+	})
+
+	var dials atomic.Int32
+	client, err := New("passthrough:///bufnet", time.Second, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		dials.Add(1)
+		return listener.DialContext(ctx)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Close() }()
 	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    trace.TraceID{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef},
-		SpanID:     trace.SpanID{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef},
-		TraceFlags: trace.FlagsSampled,
+		TraceID: trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:  trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8}, TraceFlags: trace.FlagsSampled,
 	})
 	ctx := trace.ContextWithSpanContext(context.Background(), spanContext)
+	tripID, driverID := uuid.New(), uuid.New()
 	for range 2 {
 		if err := client.RequestPosition(ctx, tripID, driverID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(received) != 2 || received[0] == received[1] {
-		t.Fatalf("expected distinct request UUIDs, received %v", received)
+	observed.Lock()
+	requests := append([]*pushv1.SendPushRequest(nil), observed.requests...)
+	parents := append([]string(nil), observed.parents...)
+	observed.Unlock()
+	if len(requests) != 2 || dials.Load() != 1 {
+		t.Fatalf("want 2 calls on one connection: calls=%d dials=%d", len(requests), dials.Load())
 	}
-	spans := exporter.GetSpans()
-	if len(spans) != 2 || len(traceparents) != 2 {
-		t.Fatalf("expected two child spans and traceparents, got %d spans and %d headers", len(spans), len(traceparents))
-	}
-	for i, span := range spans {
-		if span.Name != "push.request_position" || span.SpanKind != trace.SpanKindClient || span.Parent.SpanID() != spanContext.SpanID() || span.SpanContext.TraceID() != spanContext.TraceID() || span.Status.Code == codes.Error {
-			t.Errorf("unexpected client span: %+v", span)
-		}
-		parts := strings.Split(traceparents[i], "-")
-		if len(parts) != 4 || parts[1] != spanContext.TraceID().String() || parts[2] != span.SpanContext.SpanID().String() || parts[2] == spanContext.SpanID().String() || parts[3] != "01" {
-			t.Errorf("traceparent %q does not carry child span %s", traceparents[i], span.SpanContext.SpanID())
+	for _, request := range requests {
+		if request.GetRecipientId() != driverID.String() || request.GetData()["trip_id"] != tripID.String() || request.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+			t.Errorf("wrong gRPC payload: %+v", request)
 		}
 	}
-	if spans[0].SpanContext.SpanID() == spans[1].SpanContext.SpanID() {
-		t.Error("separate requests reused a child span ID")
+	if len(parents) != 2 {
+		t.Fatalf("expected two propagated traceparents: %+v", parents)
 	}
-}
-
-func TestRequestPositionStatusErrorsNeverRetry(t *testing.T) {
-	for _, tt := range []struct {
-		status int
-		want   error
-	}{
-		{http.StatusBadRequest, ErrUnexpectedStatus},
-		{http.StatusOK, ErrUnexpectedStatus},
-		{http.StatusTooManyRequests, ErrRateLimited},
-		{http.StatusServiceUnavailable, ErrUnavailable},
-		{http.StatusBadGateway, ErrUnavailable},
-	} {
-		t.Run(http.StatusText(tt.status), func(t *testing.T) {
-			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				w.WriteHeader(tt.status)
-				_, _ = w.Write([]byte("private error body"))
-			}))
-			defer server.Close()
-			client, err := New(server.URL, time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.CloseIdleConnections()
-			err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-			if !errors.Is(err, tt.want) {
-				t.Fatalf("expected %v, got %v", tt.want, err)
-			}
-			var statusErr *StatusError
-			if !errors.As(err, &statusErr) || statusErr.StatusCode != tt.status {
-				t.Fatalf("expected status %d, got %v", tt.status, err)
-			}
-			if strings.Contains(err.Error(), "private error body") || calls.Load() != 1 {
-				t.Fatalf("body leaked or retried: err=%v calls=%d", err, calls.Load())
-			}
-		})
+	spans := traceExporter.GetSpans()
+	if len(spans) != 2 {
+		t.Fatalf("expected two outgoing client spans, got %d", len(spans))
 	}
-}
-
-func TestRequestPositionFailureSpanRedactsBody(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
-	previousProvider := otel.GetTracerProvider()
-	otel.SetTracerProvider(provider)
-	t.Cleanup(func() {
-		otel.SetTracerProvider(previousProvider)
-		_ = provider.Shutdown(context.Background())
-	})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("private response body"))
-	}))
-	defer server.Close()
-	client, err := New(server.URL, time.Second)
-	if err != nil {
+	for i, parent := range parents {
+		if !strings.Contains(parent, fmt.Sprintf("-%s-%s-", spanContext.TraceID(), spans[i].SpanContext.SpanID())) ||
+			spans[i].Parent.SpanID() != spanContext.SpanID() || spans[i].SpanKind != trace.SpanKindClient {
+			t.Errorf("traceparent %q does not carry outgoing client span %+v", parent, spans[i])
+		}
+	}
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
 		t.Fatal(err)
 	}
-	defer client.CloseIdleConnections()
-	if err := client.RequestPosition(context.Background(), uuid.New(), uuid.New()); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("expected unavailable error: %v", err)
-	}
-	spans := exporter.GetSpans()
-	if len(spans) != 1 || spans[0].Status.Code != codes.Error || spans[0].SpanKind != trace.SpanKindClient {
-		t.Fatalf("expected errored client span: %+v", spans)
-	}
-	foundStatus := false
-	for _, attr := range spans[0].Attributes {
-		if string(attr.Key) == "http.response.status_code" && attr.Value.AsInt64() == http.StatusServiceUnavailable {
-			foundStatus = true
-		}
-		if strings.Contains(attr.Value.Emit(), "private response body") {
-			t.Errorf("response body leaked into span attribute %s", attr.Key)
-		}
-	}
-	for _, event := range spans[0].Events {
-		for _, attr := range event.Attributes {
-			if strings.Contains(attr.Value.Emit(), "private response body") {
-				t.Errorf("response body leaked into span event %s", attr.Key)
+	foundOK := false
+	for _, scope := range data.ScopeMetrics {
+		for _, entry := range scope.Metrics {
+			if entry.Name == "rpc.client.duration" {
+				if histogram, ok := entry.Data.(metricdata.Histogram[float64]); ok {
+					for _, point := range histogram.DataPoints {
+						value, ok := point.Attributes.Value(attribute.Key("rpc.grpc.status_code"))
+						foundOK = foundOK || ok && value.AsString() == "OK" && point.Count == 2
+					}
+				}
 			}
 		}
 	}
-	if !foundStatus {
-		t.Fatalf("response status missing from span: %+v", spans[0].Attributes)
+	if !foundOK {
+		t.Errorf("two successful RPCs must produce rpc.client.duration{rpc.grpc.status_code=OK}: %+v", data)
 	}
 }
 
-func TestRequestPositionTransportTimeoutAndContext(t *testing.T) {
-	var calls atomic.Int32
-	transport := NewMockRoundTripper(gomock.NewController(t))
-	transport.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
-		calls.Add(1)
-		<-r.Context().Done()
-		return nil, r.Context().Err()
-	}).AnyTimes()
-	client, err := New("http://push.example", 15*time.Millisecond, &http.Client{Transport: transport})
-	if err != nil {
-		t.Fatal(err)
+func TestNewValidatesInputs(t *testing.T) {
+	if _, err := New("", time.Second); err == nil {
+		t.Error("accepted empty gRPC address")
 	}
-	defer client.CloseIdleConnections()
-	start := time.Now()
-	err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, ErrTransport) || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
-		t.Fatalf("expected bounded transport timeout, got %v", err)
+	if _, err := New("localhost:9090", 0); err == nil {
+		t.Error("accepted zero timeout")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = client.RequestPosition(ctx, uuid.New(), uuid.New())
-	if !errors.Is(err, ErrTransport) || !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected propagated cancellation, got %v", err)
-	}
-	if calls.Load() > 2 {
-		t.Fatalf("request was retried: %d calls for 2 invocations", calls.Load())
-	}
-}
-
-type trackedBody struct {
-	*strings.Reader
-	closed bool
-}
-
-func (b *trackedBody) Close() error { b.closed = true; return nil }
-
-func TestRequestPositionDrainsAndClosesResponse(t *testing.T) {
-	for _, status := range []int{http.StatusAccepted, http.StatusBadRequest} {
-		body := &trackedBody{Reader: strings.NewReader("response to drain")}
-		transport := NewMockRoundTripper(gomock.NewController(t))
-		transport.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: status, Body: body, Header: make(http.Header), Request: r}, nil
-		})
-		client, err := New("http://push.example", time.Second, &http.Client{Transport: transport})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-		if !body.closed || body.Len() != 0 {
-			t.Errorf("status %d: response body not drained and closed", status)
-		}
-		client.CloseIdleConnections()
-	}
-}
-
-type contextBody struct {
-	ctx    context.Context
-	closed bool
-}
-
-func (b *contextBody) Read([]byte) (int, error) {
-	<-b.ctx.Done()
-	return 0, b.ctx.Err()
-}
-
-func (b *contextBody) Close() error { b.closed = true; return nil }
-
-func TestRequestPositionCapsResponseDrain(t *testing.T) {
-	body := &trackedBody{Reader: strings.NewReader(strings.Repeat("x", maxResponseDrain+1))}
-	transport := NewMockRoundTripper(gomock.NewController(t))
-	transport.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusAccepted, Body: body, Header: make(http.Header), Request: r}, nil
-	})
-	client, err := New("http://push.example", time.Second, &http.Client{Transport: transport})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.CloseIdleConnections()
-	if err := client.RequestPosition(context.Background(), uuid.New(), uuid.New()); err != nil {
-		t.Fatal(err)
-	}
-	if !body.closed || body.Len() != 1 {
-		t.Fatalf("response drain exceeded %d bytes or failed to close: remaining %d, closed %t", maxResponseDrain, body.Len(), body.closed)
-	}
-}
-
-func TestRequestPositionTimeoutDuringBodyClosesResponse(t *testing.T) {
-	var body *contextBody
-	transport := NewMockRoundTripper(gomock.NewController(t))
-	transport.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
-		body = &contextBody{ctx: r.Context()}
-		return &http.Response{StatusCode: http.StatusAccepted, Body: body, Header: make(http.Header), Request: r}, nil
-	})
-	client, err := New("http://push.example", 15*time.Millisecond, &http.Client{Transport: transport})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.CloseIdleConnections()
-	err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	if !errors.Is(err, ErrTransport) || !errors.Is(err, context.DeadlineExceeded) || body == nil || !body.closed {
-		t.Fatalf("response body deadline must return transport error and close body: %v", err)
-	}
-}
-
-func TestRequestPositionDoesNotFollowRedirect(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Location", "/another")
-		w.WriteHeader(http.StatusTemporaryRedirect)
-	}))
-	defer server.Close()
-	client, err := New(server.URL, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.CloseIdleConnections()
-	err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	var statusErr *StatusError
-	if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTemporaryRedirect || calls.Load() != 1 {
-		t.Fatalf("redirect should be rejected without retry: %v, calls %d", err, calls.Load())
-	}
-}
-
-func TestNewValidatesInputsWithoutChangingProvidedClient(t *testing.T) {
-	for _, base := range []string{"", "ftp://push.example", "http://", "http://push.example/?x=1", "http://user:pass@push.example"} {
-		if _, err := New(base, time.Second); err == nil {
-			t.Errorf("accepted invalid base URL %q", base)
-		}
-	}
-	if _, err := New("http://push.example", 0); err == nil {
-		t.Error("accepted missing timeout")
-	}
-	transport := NewMockRoundTripper(gomock.NewController(t))
-	original := &http.Client{Timeout: 2 * time.Minute, Transport: transport}
-	client, err := New("http://push.example", time.Second, original)
-	if err != nil || original.Timeout != 2*time.Minute || client.http.Timeout != time.Second {
-		t.Fatalf("provided client mutated or timeout not applied: %v", err)
+	if _, err := New("localhost:9090", -time.Second); err == nil {
+		t.Error("accepted negative timeout")
 	}
 }
