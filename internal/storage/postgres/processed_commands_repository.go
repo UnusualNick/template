@@ -12,8 +12,7 @@ import (
 	"github.com/UnusualNick/template/internal/domain"
 )
 
-// ProcessedCommandsRepository stores command IDs in the same transaction as
-// their trips. Both LockAndGet and Record require a TxManager transaction.
+// ProcessedCommandsRepository stores command IDs in the same transaction as their trips.
 type ProcessedCommandsRepository struct {
 	manager      *TxManager
 	queryTimeout time.Duration
@@ -33,11 +32,7 @@ func (r *ProcessedCommandsRepository) LockAndGet(ctx context.Context, commandID 
 
 	queryCtx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
-	// Hash collisions only serialize unrelated commands; they cannot confuse IDs
-	// because lookup and uniqueness use the full UUID, never its hash.
-	if _, err := r.manager.Executor(ctx).Exec(queryCtx,
-		"SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", commandID,
-	); err != nil {
+	if err := r.lockCommand(queryCtx, ctx, commandID); err != nil {
 		return uuid.Nil, false, fmt.Errorf("lock processed command: %w", err)
 	}
 
@@ -61,12 +56,25 @@ func (r *ProcessedCommandsRepository) Record(ctx context.Context, commandID, tri
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
+	// Record can be called without LockAndGet. Serialize writers here too;
+	// the primary key remains the final guard against duplicate command IDs.
+	if err := r.lockCommand(queryCtx, ctx, commandID); err != nil {
+		return fmt.Errorf("record processed command: %w", err)
+	}
 	if _, err := r.manager.Executor(ctx).Exec(queryCtx,
 		"INSERT INTO processed_commands (command_id, trip_id) VALUES ($1, $2)", commandID, tripID,
 	); err != nil {
 		return fmt.Errorf("record processed command: %w", err)
 	}
 	return nil
+}
+
+func (r *ProcessedCommandsRepository) lockCommand(queryCtx, txCtx context.Context, commandID uuid.UUID) error {
+	// Collisions may delay unrelated commands but cannot confuse their UUIDs.
+	_, err := r.manager.Executor(txCtx).Exec(queryCtx,
+		"SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", commandID,
+	)
+	return err
 }
 
 // GetByID fetches the complete persisted trip when an earlier command is

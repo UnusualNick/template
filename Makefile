@@ -40,8 +40,9 @@ lint:
 # Install protoc or grpcio-tools (Python fallback); override PROTOC as needed.
 # Generator versions are pinned by go.mod; temporary executables never enter the tree.
 generate-proto:
-	@tools=$$(mktemp -d -p /tmp tripgo-protoc.XXXXXXXX); \
-	case "$$(realpath "$$tools")" in /tmp/tripgo-protoc.*) ;; *) echo 'unsafe temporary directory' >&2; exit 1;; esac; \
+	@tmp_root=$$(cd "$${TMPDIR:-/tmp}" && pwd -P) || exit 1; \
+	tools=$$(mktemp -d "$$tmp_root/tripgo-protoc.XXXXXXXX") || exit 1; \
+	case "$$tools" in "$$tmp_root"/tripgo-protoc.*) ;; *) echo 'unsafe temporary directory' >&2; exit 1;; esac; \
 	trap 'rm -rf "$$tools"' EXIT; \
 	$(GO) build -o "$$tools/protoc-gen-go" google.golang.org/protobuf/cmd/protoc-gen-go && \
 	$(GO) build -o "$$tools/protoc-gen-go-grpc" google.golang.org/grpc/cmd/protoc-gen-go-grpc && \

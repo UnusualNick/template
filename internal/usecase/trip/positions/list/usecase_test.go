@@ -12,6 +12,21 @@ import (
 	"github.com/UnusualNick/template/internal/domain"
 )
 
+func TestExecuteRejectsInvalidFiltersBeforeDatabaseAccess(t *testing.T) {
+	id := uuid.New()
+	from := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	to := from.Add(-time.Hour)
+	for _, filter := range []domain.PositionFilter{
+		{Limit: -1},
+		{From: &from, To: &to},
+	} {
+		repository := NewMockpositionRepository(gomock.NewController(t))
+		if _, err := New(repository).ExecuteFiltered(context.Background(), id, filter); !errors.Is(err, domain.ErrInvalidInput) {
+			t.Errorf("filter %+v returned %v, want invalid input", filter, err)
+		}
+	}
+}
+
 func TestExecute(t *testing.T) {
 	id := uuid.New()
 	positions := []domain.TripPosition{{ID: 7, TripID: id, RecordedAt: time.Now()}}
@@ -39,7 +54,7 @@ func TestExecute(t *testing.T) {
 			if tc.id != uuid.Nil {
 				get := repository.EXPECT().GetByID(ctx, id).Return(domain.Trip{ID: id, Status: tc.status}, tc.getErr)
 				if tc.getErr == nil {
-					repository.EXPECT().ListPositions(ctx, id).Return(tc.positions, tc.listErr).After(get)
+					repository.EXPECT().ListPositions(ctx, id, domain.PositionFilter{}).Return(tc.positions, tc.listErr).After(get)
 				}
 			}
 			got, err := New(repository).Execute(ctx, tc.id)

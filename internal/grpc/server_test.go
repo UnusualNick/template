@@ -90,7 +90,12 @@ func TestGRPCMethodsSuccess(t *testing.T) {
 	completed.FinishedAt = &when
 	finish.EXPECT().Execute(gomock.Any(), id).Return(completed, nil)
 	save.EXPECT().Execute(gomock.Any(), id, domain.CreatePosition{Coordinates: position.Coordinates, RecordedAt: when}).Return(position, nil)
-	list.EXPECT().Execute(gomock.Any(), id).Return([]domain.TripPosition{{ID: 1, TripID: id, RecordedAt: when.Add(-time.Hour)}, position, {ID: 3, TripID: id, RecordedAt: when.Add(time.Hour)}}, nil)
+	list.EXPECT().ExecuteFiltered(gomock.Any(), id, gomock.Any()).DoAndReturn(func(_ context.Context, _ uuid.UUID, filter domain.PositionFilter) ([]domain.TripPosition, error) {
+		if filter.From == nil || !filter.From.Equal(when) || filter.To == nil || !filter.To.Equal(when) || filter.Limit != 1 {
+			t.Errorf("unexpected position filter: %+v", filter)
+		}
+		return []domain.TripPosition{position}, nil
+	})
 	_, client := testClient(t, create, get, finish, save, list, nil)
 	created, err := client.CreateTrip(ctx, &tripv1.CreateTripRequest{UserId: user.String(), DriverId: driver.String(), StartPoint: &tripv1.Coordinates{Latitude: 1, Longitude: 2}, EndPoint: &tripv1.Coordinates{Latitude: 3, Longitude: 4}, Price: 500})
 	if err != nil || created.GetId() != id.String() || created.GetStatus() != tripv1.TripStatus_TRIP_STATUS_ACTIVE || created.GetStartedAt() == nil {
@@ -134,7 +139,7 @@ func TestEveryMethodMapsDomainErrors(t *testing.T) {
 			get.EXPECT().Execute(gomock.Any(), gomock.Any()).Return(domain.Trip{}, tc.failure)
 			finish.EXPECT().Execute(gomock.Any(), gomock.Any()).Return(domain.Trip{}, tc.failure)
 			save.EXPECT().Execute(gomock.Any(), gomock.Any(), gomock.Any()).Return(domain.TripPosition{}, tc.failure)
-			list.EXPECT().Execute(gomock.Any(), gomock.Any()).Return(nil, tc.failure)
+			list.EXPECT().ExecuteFiltered(gomock.Any(), gomock.Any(), domain.PositionFilter{}).Return(nil, tc.failure)
 			var logbuf bytes.Buffer
 			_, client := testClient(t, create, get, finish, save, list, slog.New(slog.NewJSONHandler(&logbuf, nil)))
 			calls := map[string]func() error{

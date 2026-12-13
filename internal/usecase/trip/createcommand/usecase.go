@@ -49,10 +49,8 @@ type Usecase struct {
 	onCreated func(context.Context)
 }
 
-// New accepts the existing create-trip usecase as creator. Pass a creator
-// without its own success hook: its nested transaction returns before the
-// command's outer transaction commits. The optional hook runs after that
-// outer commit, and never for a duplicate.
+// New runs onCreated after the outer transaction commits, not for duplicates.
+// The creator must not run a success hook from its nested transaction.
 func New(creator TripCreator, store CommandStore, txManager TxManager, onCreated ...func(context.Context)) *Usecase {
 	u := &Usecase{creator: creator, store: store, txManager: txManager}
 	if len(onCreated) != 0 {

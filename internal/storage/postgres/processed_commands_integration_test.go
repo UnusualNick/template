@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/mock/gomock"
 
@@ -122,6 +123,52 @@ func TestConcurrentDuplicateCommand(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("trip count=%d, want 1", count)
+	}
+}
+
+func TestConcurrentRecordWithoutLockAndGet(t *testing.T) {
+	pool, usecase, command := setupCommandTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	created, err := usecase.Execute(ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := postgres.NewTxManager(pool)
+	repo := postgres.NewProcessedCommandsRepository(manager, 8*time.Second)
+	id := uuid.New()
+	var errs [2]error
+	var workers sync.WaitGroup
+	workers.Add(len(errs))
+	start := make(chan struct{})
+	for i := range errs {
+		go func(i int) {
+			defer workers.Done()
+			<-start
+			errs[i] = manager.Do(ctx, func(txCtx context.Context) error {
+				return repo.Record(txCtx, id, created.Trip.ID)
+			})
+		}(i)
+	}
+	close(start)
+	workers.Wait()
+	if (errs[0] == nil) == (errs[1] == nil) {
+		t.Fatalf("expected one insert and one unique-key failure, got %v and %v", errs[0], errs[1])
+	}
+	failure := errs[0]
+	if failure == nil {
+		failure = errs[1]
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(failure, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("duplicate insert = %v, want unique violation", failure)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM processed_commands WHERE command_id = $1", id).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("recorded command %d times, want 1", count)
 	}
 }
 

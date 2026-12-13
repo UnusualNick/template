@@ -12,14 +12,11 @@ import (
 )
 
 var (
-	// ErrSlowSubscriber means a subscriber did not drain its bounded queue.
 	ErrSlowSubscriber = errors.New("position subscriber queue is full")
-	// ErrHubClosed means the service is shutting down (or has shut down).
-	ErrHubClosed = errors.New("position subscription hub is closed")
+	ErrHubClosed      = errors.New("position subscription hub is closed")
 )
 
-// Hub maintains the current subscribers for each trip. It does not retain
-// completed trip IDs: callers must subscribe before reading the trip's status.
+// Hub tracks live subscribers but does not remember completed trips.
 type Hub struct {
 	mu          sync.Mutex
 	subscribers map[uuid.UUID]map[*Subscription]struct{}
@@ -27,7 +24,6 @@ type Hub struct {
 	bufferSize  int
 }
 
-// New creates a hub whose subscribers each have a separate, bounded queue.
 func New(bufferSize int) (*Hub, error) {
 	if bufferSize <= 0 {
 		return nil, fmt.Errorf("position subscriber buffer size must be positive: %d", bufferSize)

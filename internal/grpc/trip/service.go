@@ -21,7 +21,6 @@ import (
 	positionstream "github.com/UnusualNick/template/internal/stream/positions"
 )
 
-// The usecase interfaces belong to this incoming transport, not to the domain.
 type CreateTrip interface {
 	Execute(context.Context, domain.CreateTrip) (domain.Trip, error)
 }
@@ -35,7 +34,7 @@ type SavePosition interface {
 	Execute(context.Context, uuid.UUID, domain.CreatePosition) (domain.TripPosition, error)
 }
 type ListPositions interface {
-	Execute(context.Context, uuid.UUID) ([]domain.TripPosition, error)
+	ExecuteFiltered(context.Context, uuid.UUID, domain.PositionFilter) ([]domain.TripPosition, error)
 }
 
 type Service struct {
@@ -136,19 +135,20 @@ func (s *Service) ListPositions(ctx context.Context, req *tripv1.ListPositionsRe
 	if req.GetFrom() != nil && req.GetTo() != nil && from.After(to) {
 		return nil, toStatus(invalid("from", "must not be later than to"))
 	}
-	positions, err := s.list.Execute(ctx, id)
+	filter := domain.PositionFilter{Limit: req.GetLimit()}
+	if req.GetFrom() != nil {
+		filter.From = &from
+	}
+	if req.GetTo() != nil {
+		filter.To = &to
+	}
+	positions, err := s.list.ExecuteFiltered(ctx, id, filter)
 	if err != nil {
 		return nil, toStatus(err)
 	}
 	result := &tripv1.ListPositionsResponse{Positions: make([]*tripv1.Position, 0, len(positions))}
 	for _, position := range positions {
-		if req.GetFrom() != nil && position.RecordedAt.Before(from) || req.GetTo() != nil && position.RecordedAt.After(to) {
-			continue
-		}
 		result.Positions = append(result.Positions, positionToProto(position))
-		if req.GetLimit() > 0 && len(result.Positions) >= int(req.GetLimit()) {
-			break
-		}
 	}
 	return result, nil
 }

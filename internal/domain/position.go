@@ -14,6 +14,14 @@ type TripPosition struct {
 	RecordedAt  time.Time
 }
 
+// PositionFilter bounds a route by inclusive device timestamps and an optional row limit.
+// A zero limit returns the full route.
+type PositionFilter struct {
+	From  *time.Time
+	To    *time.Time
+	Limit int32
+}
+
 // CreatePosition is the client-provided location and its device timestamp.
 type CreatePosition struct {
 	Coordinates Coordinates

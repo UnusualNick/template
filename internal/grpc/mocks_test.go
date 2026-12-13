@@ -193,17 +193,17 @@ func (m *MockListPositions) EXPECT() *MockListPositionsMockRecorder {
 	return m.recorder
 }
 
-// Execute mocks base method.
-func (m *MockListPositions) Execute(arg0 context.Context, arg1 uuid.UUID) ([]domain.TripPosition, error) {
+// ExecuteFiltered mocks base method.
+func (m *MockListPositions) ExecuteFiltered(arg0 context.Context, arg1 uuid.UUID, arg2 domain.PositionFilter) ([]domain.TripPosition, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Execute", arg0, arg1)
+	ret := m.ctrl.Call(m, "ExecuteFiltered", arg0, arg1, arg2)
 	ret0, _ := ret[0].([]domain.TripPosition)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// Execute indicates an expected call of Execute.
-func (mr *MockListPositionsMockRecorder) Execute(arg0, arg1 any) *gomock.Call {
+// ExecuteFiltered indicates an expected call of ExecuteFiltered.
+func (mr *MockListPositionsMockRecorder) ExecuteFiltered(arg0, arg1, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Execute", reflect.TypeOf((*MockListPositions)(nil).Execute), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteFiltered", reflect.TypeOf((*MockListPositions)(nil).ExecuteFiltered), arg0, arg1, arg2)
 }
